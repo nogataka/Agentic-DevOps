@@ -1,0 +1,96 @@
+name: "Copilot: CodeQL Fix"
+
+on:
+  # CodeQLスキャン完了後
+  workflow_run:
+    workflows: ["CodeQL"]
+    types: [completed]
+  # 手動実行
+  workflow_dispatch:
+  # 平日定期実行（JST 11:00 = UTC 2:00）
+  schedule:
+    - cron: "0 2 * * 1-5"
+
+permissions:
+  issues: write
+  security-events: read
+
+jobs:
+  create-fix-issues:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check for open alerts
+        id: alerts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ALERTS=$(gh api repos/${{ github.repository }}/code-scanning/alerts?state=open --jq 'length' 2>/dev/null || echo "0")
+          echo "count=${ALERTS}" >> "$GITHUB_OUTPUT"
+
+          if [ "$ALERTS" = "0" ] || [ "$ALERTS" = "" ]; then
+            echo "No open alerts."
+            echo "has_alerts=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Found ${ALERTS} open alert(s)."
+            echo "has_alerts=true" >> "$GITHUB_OUTPUT"
+
+            # アラート詳細を取得
+            ALERT_DETAILS=$(gh api repos/${{ github.repository }}/code-scanning/alerts?state=open \
+              --jq '.[:5] | .[] | "- **#\(.number)** [\(.rule.severity)] \(.rule.id): \(.most_recent_instance.location.path):\(.most_recent_instance.location.start_line)"' 2>/dev/null || echo "詳細取得失敗")
+
+            {
+              echo "ALERT_DETAILS<<HEREDOC_EOF"
+              echo "${ALERT_DETAILS}"
+              echo "HEREDOC_EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create fix issue
+        if: steps.alerts.outputs.has_alerts == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # 既存の未クローズ Issue がないか確認
+          EXISTING=$(gh issue list --repo ${{ github.repository }} --label "codeql,agent" --state open --json number --jq 'length' 2>/dev/null || echo "0")
+          if [ "$EXISTING" != "0" ]; then
+            echo "既存のCodeQL fix Issueがあるためスキップ"
+            exit 0
+          fi
+
+          gh issue create \
+            --repo ${{ github.repository }} \
+            --title "CodeQL: ${{ steps.alerts.outputs.count }} open alert(s) need fix" \
+            --body "$(cat <<'HEREDOC_EOF'
+          ## CodeQL アラート修正依頼
+
+          以下の open アラートを確認し、修正パッチを提案してください。
+
+          ### アラート一覧
+          ${{ steps.alerts.outputs.ALERT_DETAILS }}
+
+          ### 手順
+
+          1. 各アラートの詳細を確認:
+             ```bash
+             gh api repos/${{ github.repository }}/code-scanning/alerts/{number}
+             ```
+          2. 対象コードを読み取り、脆弱性を理解する
+          3. 修正パッチを作成する
+
+          ### 修正してよいもの
+          - エスケープ処理の追加
+          - ハードコードされたシークレットの環境変数化
+          - 非推奨APIの代替API置換（1対1の場合）
+
+          ### 修正しないもの（このIssueにコメントで報告のみ）
+          - 認証・認可ロジックの変更
+          - データフロー全体に影響する修正
+          - スキーマ変更、決済ロジック
+
+          ### 出力
+          - 修正PRを作成（1アラートにつき1PR推奨）
+          - PRタイトル: `fix: resolve CodeQL alert #{number} ({rule_id})`
+          HEREDOC_EOF
+          )" \
+            --label "security,codeql,agent" \
+            --assignee "copilot"

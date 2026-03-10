@@ -1,0 +1,81 @@
+name: "Copilot: E2E Triage"
+
+# E2Eテスト失敗時に Issue を作成し Copilot にアサイン
+# ⚠️ "E2E Tests" を実際のワークフロー名に変更してください
+on:
+  workflow_run:
+    workflows: ["E2E Tests"]
+    types: [completed]
+
+permissions:
+  issues: write
+  actions: read
+
+jobs:
+  create-triage-issue:
+    runs-on: ubuntu-latest
+    if: github.event.workflow_run.conclusion == 'failure'
+    steps:
+      - name: Collect failure info
+        id: failure
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RUN_ID=${{ github.event.workflow_run.id }}
+          BRANCH=${{ github.event.workflow_run.head_branch }}
+
+          # 失敗したジョブ情報
+          FAILED_JOBS=$(gh run view $RUN_ID --repo ${{ github.repository }} --json jobs --jq '[.jobs[] | select(.conclusion=="failure") | .name] | join(", ")' 2>/dev/null || echo "取得失敗")
+
+          # 失敗ログ（末尾200行）
+          FAILED_LOG=$(gh run view $RUN_ID --repo ${{ github.repository }} --log-failed 2>/dev/null | tail -100 || echo "ログ取得失敗")
+
+          # Issue本文を構築
+          {
+            echo "ISSUE_BODY<<HEREDOC_EOF"
+            echo "## E2E テスト失敗トリアージ依頼"
+            echo ""
+            echo "| 項目 | 値 |"
+            echo "|------|-----|"
+            echo "| Workflow Run | [#${RUN_ID}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${RUN_ID}) |"
+            echo "| ブランチ | \`${BRANCH}\` |"
+            echo "| 失敗ジョブ | ${FAILED_JOBS} |"
+            echo ""
+            echo "## 依頼内容"
+            echo ""
+            echo "以下の手順でトリアージしてください:"
+            echo ""
+            echo "1. 失敗ログを分析し、根本原因を特定する"
+            echo "2. 以下の4カテゴリに分類する:"
+            echo "   - **Product Defect**: 実際のバグ（コード変更が原因）"
+            echo "   - **Test Defect**: テストコードの問題（古いロケーター等）"
+            echo "   - **Flaky Test**: タイミング依存、非決定的"
+            echo "   - **Environment Issue**: CI環境固有の問題"
+            echo "3. 根本原因と推奨アクションをこのIssueにコメントする"
+            echo "4. Test Defect の場合は修正PRを作成する"
+            echo ""
+            echo "## 失敗ログ（末尾100行）"
+            echo ""
+            echo "\`\`\`"
+            echo "${FAILED_LOG}"
+            echo "\`\`\`"
+            echo ""
+            echo "## 追加情報の取得方法"
+            echo ""
+            echo "\`\`\`bash"
+            echo "gh run view ${RUN_ID} --log-failed"
+            echo "gh run view ${RUN_ID} --json jobs"
+            echo "\`\`\`"
+            echo "HEREDOC_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create triage issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue create \
+            --repo ${{ github.repository }} \
+            --title "E2E Triage: ${{ github.event.workflow_run.head_branch }} (Run #${{ github.event.workflow_run.id }})" \
+            --body "${{ steps.failure.outputs.ISSUE_BODY }}" \
+            --label "triage,e2e,agent" \
+            --assignee "copilot"
